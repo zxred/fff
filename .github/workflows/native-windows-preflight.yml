@@ -1,0 +1,38 @@
+name: Native Windows build preflight
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - native-build/windows
+    paths:
+      - .github/workflows/native-windows-preflight.yml
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 8
+    steps:
+      - name: Verify the native compiler and Windows SDK
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -version '[18.0,19.0)' -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
+          if (-not $install) { throw 'Visual Studio 2026 with MSVC 14.44 not found.' }
+          $toolset = Get-ChildItem (Join-Path $install 'VC\Tools\MSVC') -Directory -Filter '14.44*'
+          if (-not $toolset) { throw 'MSVC 14.44 toolset files not found.' }
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Include\10.0.26100.0\um\Windows.h'
+          if (-not (Test-Path $sdk)) { throw 'Windows SDK 10.0.26100.0 not found.' }
+          $compiler = Join-Path ($toolset | Select-Object -First 1).FullName 'bin\Hostx64\x64\cl.exe'
+          if (-not (Test-Path $compiler)) { throw 'x64 compiler not found.' }
+          Write-Host "Compiler: $compiler"
+          Write-Host "SDK header: $sdk"
+          cmake --version
+          if ($LASTEXITCODE -ne 0) { throw 'CMake failed to launch.' }
+      - name: Verify the pinned upstream tag
+        shell: pwsh
+        run: |
+          $expected = '2ace1e894515be4cf8c9e9c69347346404effe42'
+          $refs = git ls-remote --exit-code https://github.com/telegramdesktop/tdesktop.git 'refs/tags/v7.5.3' 'refs/tags/v7.5.3^{}'
+          if ($LASTEXITCODE -ne 0 -or -not ($refs -match "^$expected\s")) { throw 'Pinned TDesktop tag did not resolve to the expected source commit.' }
+          Write-Host "Upstream TDesktop v7.5.3: $expected"
