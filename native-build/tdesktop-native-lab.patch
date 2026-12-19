@@ -1,0 +1,1053 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -6,6 +6,18 @@
+ 
+ add_executable(Telegram WIN32 MACOSX_BUNDLE)
+ init_non_host_target(Telegram)
++
++# Original executable, explicitly offline only. Normal build is unchanged.
++option(TDESKTOP_GIFT_LAB "Compile the Telegram Desktop target as a loopback-only lab" OFF)
++if (TDESKTOP_GIFT_LAB)
++    target_compile_definitions(Telegram PRIVATE TDESKTOP_GIFT_LAB=1)
++    target_sources(Telegram PRIVATE
++        SourceFiles/gift_lab_native/local_gift_provider.cpp
++        SourceFiles/gift_lab_native/local_gift_provider.h
++        SourceFiles/gift_lab_native/native_screen.cpp
++        SourceFiles/gift_lab_native/native_screen.h
++    )
++endif()
+ 
+ add_subdirectory(lib_rpl)
+ add_subdirectory(lib_crl)
+diff --git a/Telegram/SourceFiles/main.cpp b/Telegram/SourceFiles/main.cpp
+--- a/Telegram/SourceFiles/main.cpp
++++ b/Telegram/SourceFiles/main.cpp
+@@ -20,5 +20,9 @@
+ 	OPENSSL_init_crypto(OPENSSL_INIT_NO_ATEXIT, nullptr);
+ 
+ 	const auto launcher = Core::Launcher::Create(argc, argv);
++	#ifdef TDESKTOP_GIFT_LAB
++	return launcher ? launcher->execGiftLab() : 1;
++#else
+ 	return launcher ? launcher->exec() : 1;
++#endif
+ }
+diff --git a/Telegram/SourceFiles/core/launcher.h b/Telegram/SourceFiles/core/launcher.h
+--- a/Telegram/SourceFiles/core/launcher.h
++++ b/Telegram/SourceFiles/core/launcher.h
+@@ -28,6 +28,9 @@
+ 	}
+ 
+ 	virtual int exec();
++#ifdef TDESKTOP_GIFT_LAB
++	int execGiftLab();
++#endif
+ 
+ 	const QStringList &arguments() const;
+ 	QString initialWorkingDir() const;
+diff --git a/Telegram/SourceFiles/core/launcher.cpp b/Telegram/SourceFiles/core/launcher.cpp
+--- a/Telegram/SourceFiles/core/launcher.cpp
++++ b/Telegram/SourceFiles/core/launcher.cpp
+@@ -22,6 +22,13 @@
+ #include <QtCore/QLoggingCategory>
+ #include <QtCore/QStandardPaths>
+ #include <QtCore/QLibraryInfo>
++#ifdef TDESKTOP_GIFT_LAB
++#include <QtCore/QDirIterator>
++#include <QtCore/QFileInfo>
++#include <QtCore/QSaveFile>
++#include <QtWidgets/QMessageBox>
++#include <array>
++#endif
+ 
+ extern "C" {
+ #include <libavutil/log.h>
+@@ -672,6 +679,82 @@
+ 	}
+ }
+ 
++#ifdef TDESKTOP_GIFT_LAB
++int Launcher::execGiftLab() {
++	// No command-line paths or remote options from the ordinary launcher.
++	// In particular do not run the Windows installer/updater gateway, claim
++	// Telegram's IPC name, inspect portable data or register tg: handlers.
++	auto argc = 1;
++	auto argv = std::array<char*, 2>{ _argv[0], nullptr };
++	Sandbox sandbox(argc, argv.data());
++	QApplication::setApplicationName(u"TelegramGiftLab"_q);
++	QApplication::setApplicationDisplayName(u"Telegram Desktop — Gift Lab"_q);
++	const auto parent = QStandardPaths::writableLocation(
++		QStandardPaths::GenericDataLocation);
++	const auto root = QDir(parent).absoluteFilePath(u"GiftLab/tdata-lab/native-ui"_q);
++	const auto reject = [&] {
++		QMessageBox::critical(nullptr, u"Gift Lab"_q,
++			u"Не удалось открыть отдельное хранилище песочницы. Обычный Telegram не запущен."_q);
++		return 2;
++	};
++	const auto redirected = [](const QFileInfo &info) {
++		return info.isSymLink() || info.isJunction();
++	};
++	if (parent.isEmpty() || !QDir::isAbsolutePath(parent)) {
++		return reject();
++	}
++	for (auto path = root;;) {
++		const auto info = QFileInfo(path);
++		if (redirected(info)
++			|| (info.exists() && !info.isDir())
++			|| (info.fileName().compare(u"tdata"_q, Qt::CaseInsensitive) == 0)
++			|| (info.fileName().compare(u"Telegram Desktop"_q, Qt::CaseInsensitive) == 0)) {
++			return reject();
++		}
++		auto branch = QDir(path);
++		if (!branch.cdUp() || branch.absolutePath() == path) break;
++		path = branch.absolutePath();
++	}
++	if (!QDir().mkpath(root)) {
++		return reject();
++	}
++	auto entries = QDirIterator(root, QDir::AllEntries | QDir::Hidden
++		| QDir::System | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
++	while (entries.hasNext()) {
++		entries.next();
++		if (redirected(entries.fileInfo())) return reject();
++	}
++	auto rootDir = QDir(root);
++	const auto marker = rootDir.absoluteFilePath(u".gift-lab-native-v1"_q);
++	if (!QFileInfo::exists(marker)) {
++		if (!rootDir.entryList(QDir::AllEntries | QDir::Hidden
++			| QDir::System | QDir::NoDotAndDotDot).empty()) {
++			return reject();
++		}
++		auto file = QSaveFile(marker);
++		const auto identity = QByteArray("Gift Lab local desktop configuration");
++		if (!file.open(QIODevice::WriteOnly)
++			|| file.write(identity) != identity.size()
++			|| !file.commit()) {
++			return reject();
++		}
++	}
++	if (!QDir::setCurrent(root)) {
++		return reject();
++	}
++	cForceWorkingDir(root + '/');
++	base::options::init(root + u"/sandbox-options.json"_q);
++	// The native widgets use Telegram's queued main thread processor.
++	// No normal log migration, OS application integration or stock IPC.
++	Ui::MainQueueProcessor processor;
++	base::ConcurrentTimerEnvironment environment;
++	ThirdParty::start();
++	const auto result = sandbox.startGiftLab();
++	ThirdParty::finish();
++	return result;
++}
++#endif
++
+ int Launcher::executeApplication() {
+ 	FilteredCommandLineArguments arguments(_argc, _argv);
+ 	Sandbox sandbox(arguments.count(), arguments.values());
+diff --git a/Telegram/SourceFiles/core/sandbox.h b/Telegram/SourceFiles/core/sandbox.h
+--- a/Telegram/SourceFiles/core/sandbox.h
++++ b/Telegram/SourceFiles/core/sandbox.h
+@@ -46,6 +46,9 @@
+ 	Sandbox &operator=(const Sandbox &other) = delete;
+ 
+ 	int start();
++#ifdef TDESKTOP_GIFT_LAB
++	int startGiftLab();
++#endif
+ 
+ 	void refreshGlobalProxy();
+ 
+diff --git a/Telegram/SourceFiles/core/sandbox.cpp b/Telegram/SourceFiles/core/sandbox.cpp
+--- a/Telegram/SourceFiles/core/sandbox.cpp
++++ b/Telegram/SourceFiles/core/sandbox.cpp
+@@ -113,6 +113,20 @@
+ 	Platform::CreateGlobalMenu();
+ #endif // Q_OS_MACOS
+ }
++
++#ifdef TDESKTOP_GIFT_LAB
++int Sandbox::startGiftLab() {
++	_started = true;
++	// Keep the QApplication/event plumbing; never start stock IPC,
++	// crash-reporting workflow or update checker.
++	setupScreenScale();
++	_application = std::make_unique<Application>();
++	_application->runGiftLab();
++	const auto result = exec();
++	_application = nullptr;
++	return result;
++}
++#endif
+ 
+ int Sandbox::start() {
+ 	{
+diff --git a/Telegram/SourceFiles/core/application.h b/Telegram/SourceFiles/core/application.h
+--- a/Telegram/SourceFiles/core/application.h
++++ b/Telegram/SourceFiles/core/application.h
+@@ -147,6 +147,9 @@
+ 	~Application();
+ 
+ 	void run();
++#ifdef TDESKTOP_GIFT_LAB
++	void runGiftLab();
++#endif
+ 
+ 	[[nodiscard]] Platform::Integration &platformIntegration() const {
+ 		return *_platformIntegration;
+diff --git a/Telegram/SourceFiles/core/application.cpp b/Telegram/SourceFiles/core/application.cpp
+--- a/Telegram/SourceFiles/core/application.cpp
++++ b/Telegram/SourceFiles/core/application.cpp
+@@ -6,6 +6,9 @@
+ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "core/application.h"
++#ifdef TDESKTOP_GIFT_LAB
++#include "gift_lab_native/native_screen.h"
++#endif
+ 
+ #include "data/data_abstract_structure.h"
+ #include "data/data_channel.h"
+@@ -264,6 +267,25 @@
+ }
+ 
+ Application::~Application() {
++#ifdef TDESKTOP_GIFT_LAB
++	// Only release subsystems actually started by the sandbox path.
++	if (_saveSettingsTimer && _saveSettingsTimer->isActive()) {
++		Local::writeSettings();
++	}
++	_windowStack.clear();
++	setLastActiveWindow(nullptr);
++	_windowInSettings = _lastActivePrimaryWindow = nullptr;
++	_windows.clear();
++	_private->proxyRotation = nullptr;
++	_lifetime.destroy();
++	Ui::Emoji::Clear();
++	Ui::FinishCachedCorners();
++	Window::Theme::Uninitialize();
++	Local::finish();
++	style::StopManager();
++	Instance = nullptr;
++	return;
++#else
+ 	if (_savedWindows) {
+ 		_savedWindows->writeNow();
+ 	}
+@@ -310,7 +332,35 @@
+ 	style::StopManager();
+ 
+ 	Instance = nullptr;
+-}
++#endif
++}
++
++#ifdef TDESKTOP_GIFT_LAB
++void Application::runGiftLab() {
++	// Actual MainWindow and bundled style, without starting Main::Domain:
++	// no Main::Account or Main::Session, auth, cloud language, or cloud media.
++	_notifications = std::make_unique<Window::Notifications::System>();
++	startLocalStorage();
++	settings().setWorkMode(Settings::WorkMode::WindowOnly);
++	style::SetCustomFont(settings().customFontFamily());
++	style::internal::StartFonts();
++	ValidateScale();
++	_translator = std::make_unique<Lang::Translator>();
++	QCoreApplication::instance()->installTranslator(_translator.get());
++	style::StartManager(cScale());
++	Ui::Accessible::Init();
++	Ui::InitTextOptions();
++	Ui::StartCachedCorners();
++	Ui::Emoji::Init();
++	_windows.emplace(nullptr, std::make_unique<Window::Controller>());
++	const auto controller = _windows.front().second.get();
++	setLastActiveWindow(controller);
++	_windowInSettings = _lastActivePrimaryWindow = controller;
++	GiftLab::Offline::AttachNativeScreen(*controller->widget());
++	controller->widget()->resize(820, 740);
++	controller->widget()->show();
++}
++#endif
+ 
+ void Application::run() {
+ 	// Depends on OpenSSL on macOS, so on ThirdParty::start().
+diff --git a/Telegram/SourceFiles/window/main_window.cpp b/Telegram/SourceFiles/window/main_window.cpp
+--- a/Telegram/SourceFiles/window/main_window.cpp
++++ b/Telegram/SourceFiles/window/main_window.cpp
+@@ -967,6 +967,10 @@
+ }
+ 
+ void MainWindow::updateTitle() {
++#ifdef TDESKTOP_GIFT_LAB
++	setDialogTitle(u"Telegram Desktop — Gift Lab (локальная песочница)"_q, nullptr);
++	return;
++#else
+ 	if (Core::Quitting()) {
+ 		return;
+ 	}
+@@ -1016,6 +1020,7 @@
+ 		? u" \u2013"_q
+ 		: QString();
+ 	setDialogTitle(primary + middle + added + suffix, thread);
++#endif
+ }
+ 
+ void MainWindow::setDialogTitle(const QString &text, Data::Thread *) {
+diff --git a/Telegram/SourceFiles/mainwindow.cpp b/Telegram/SourceFiles/mainwindow.cpp
+--- a/Telegram/SourceFiles/mainwindow.cpp
++++ b/Telegram/SourceFiles/mainwindow.cpp
+@@ -737,6 +737,9 @@
+ }
+ 
+ void MainWindow::closeEvent(QCloseEvent *e) {
++#ifdef TDESKTOP_GIFT_LAB
++	e->accept();
++#else
+ 	if (Core::Sandbox::Instance().isSavingSession() || Core::Quitting()) {
+ 		e->accept();
+ 		Core::Quit();
+@@ -760,6 +763,7 @@
+ 	if (!hasAuth || !hideNoQuit()) {
+ 		Core::Quit();
+ 	}
++#endif
+ }
+ 
+ void MainWindow::updateControlsGeometry() {
+diff --git a/Telegram/SourceFiles/gift_lab_native/local_gift_provider.cpp b/Telegram/SourceFiles/gift_lab_native/local_gift_provider.cpp
+new file mode 100644
+--- /dev/null
++++ b/Telegram/SourceFiles/gift_lab_native/local_gift_provider.cpp
+@@ -0,0 +1,239 @@
++#include "local_gift_provider.h"
++
++#include <QtCore/QJsonDocument>
++#include <QtCore/QJsonParseError>
++#include <QtCore/QRegularExpression>
++#include <QtCore/QUrl>
++#include <QtNetwork/QNetworkProxy>
++#include <QtNetwork/QNetworkReply>
++#include <QtNetwork/QNetworkRequest>
++
++namespace GiftLab::Offline {
++namespace {
++constexpr auto MaxPayload = 1024 * 1024;
++
++Reply Error(QString reason) {
++    return { {}, std::move(reason) };
++}
++
++QJsonObject Amount(qint64 value, const QString &currency, const QString &key) {
++    return {
++        { QStringLiteral("amount"), QJsonValue(value) },
++        { QStringLiteral("currency"), currency },
++        { QStringLiteral("key"), key },
++    };
++}
++} // namespace
++
++LocalGiftProvider::LocalGiftProvider(quint16 port, QObject *parent)
++: QObject(parent)
++, _port(port)
++, _nam() {
++    _nam.setProxy(QNetworkProxy(QNetworkProxy::NoProxy));
++    _nam.setTransferTimeout(6000);
++}
++
++void LocalGiftProvider::confirmServer(Done done) {
++    _confirmed = false;
++    _challenge.clear();
++    _token.clear();
++    call(QStringLiteral("health"), {}, false, Requirement::None,
++        [this, done = std::move(done)](Reply result) mutable {
++            if (result.ok()
++                && result.data.value(QStringLiteral("sandbox")).toBool()
++                && result.data.value(QStringLiteral("ok")).toBool()) {
++                _confirmed = true;
++            } else if (result.ok()) {
++                result = Error(QStringLiteral("Сервис не подтвердил режим песочницы."));
++            }
++            done(std::move(result));
++        });
++}
++
++void LocalGiftProvider::beginDemoAlias(const QString &alias, Done done) {
++    static const auto Pattern = QRegularExpression(QStringLiteral(R"(\A[0-9]{1,15}\z)"));
++    if (!_token.isEmpty()) {
++        done(Error(QStringLiteral("Сначала выйди из текущего тестового профиля.")));
++        return;
++    }
++    _challenge.clear();
++    if (!Pattern.match(alias).hasMatch()) {
++        done(Error(QStringLiteral("Нужен придуманный тестовый номер: от 1 до 15 цифр.")));
++        return;
++    }
++    call(QStringLiteral("auth/start"), {
++        { QStringLiteral("alias"), alias },
++    }, true, Requirement::Sandbox, [this, alias, done = std::move(done)](Reply result) mutable {
++        if (result.ok()) {
++            const auto challenge = result.data.value(QStringLiteral("challenge")).toString();
++            if (challenge.isEmpty() || challenge.size() > 100
++                || !result.data.value(QStringLiteral("test")).toBool()
++                || result.data.value(QStringLiteral("alias")).toString() != alias) {
++                result = Error(QStringLiteral("Сервис не выдал тестовый вход."));
++            } else {
++                _challenge = challenge;
++            }
++        }
++        // Keep protocol-only values out of view callbacks.
++        result.data.remove(QStringLiteral("challenge"));
++        done(std::move(result));
++    });
++}
++
++void LocalGiftProvider::unlockDemoAlias(const QString &pin, Done done) {
++    if (_challenge.isEmpty() || !_token.isEmpty()) {
++        done(Error(QStringLiteral("Сначала выбери тестовый номер.")));
++        return;
++    }
++    // A real SMS/Telegram code must never be accepted or sent.
++    if (pin != QStringLiteral("890909")) {
++        done(Error(QStringLiteral("Нужен показанный код песочницы, а не код Telegram.")));
++        return;
++    }
++    call(QStringLiteral("auth/verify"), {
++        { QStringLiteral("challenge"), _challenge },
++        { QStringLiteral("code"), pin },
++    }, true, Requirement::Sandbox, [this, done = std::move(done)](Reply result) mutable {
++        if (result.ok()) {
++            static const auto TokenPattern = QRegularExpression(QStringLiteral(R"(\A[A-Za-z0-9_-]{20,100}\z)"));
++            const auto token = result.data.value(QStringLiteral("token")).toString();
++            if (!TokenPattern.match(token).hasMatch()
++                || !result.data.value(QStringLiteral("profile")).isObject()) {
++                result = Error(QStringLiteral("Сервис не выдал тестовую сессию."));
++            } else {
++                _challenge.clear();
++                _token = token.toLatin1();
++            }
++        }
++        result.data.remove(QStringLiteral("token"));
++        done(std::move(result));
++    });
++}
++
++void LocalGiftProvider::logout(Done done) {
++    post(QStringLiteral("logout"), {}, [this, done = std::move(done)](Reply result) mutable {
++        _token.clear();
++        _challenge.clear();
++        done(std::move(result));
++    });
++}
++void LocalGiftProvider::profile(Done done) { get(QStringLiteral("me"), std::move(done)); }
++void LocalGiftProvider::users(Done done) { get(QStringLiteral("users"), std::move(done)); }
++void LocalGiftProvider::catalog(Done done) { get(QStringLiteral("catalog"), std::move(done)); }
++void LocalGiftProvider::inventory(Done done) { get(QStringLiteral("inventory"), std::move(done)); }
++void LocalGiftProvider::ledger(Done done) { get(QStringLiteral("ledger"), std::move(done)); }
++void LocalGiftProvider::updateProfile(const QString &name, const QString &bio, bool aliasPublic, Done done) {
++    post(QStringLiteral("profile"), {
++        { QStringLiteral("name"), name },
++        { QStringLiteral("bio"), bio },
++        { QStringLiteral("phone_public"), aliasPublic },
++    }, std::move(done));
++}
++void LocalGiftProvider::importSnapshot(QJsonObject snapshot, Done done) {
++    post(QStringLiteral("catalog/import"), std::move(snapshot), std::move(done));
++}
++void LocalGiftProvider::buy(const QString &id, const QString &requestId, Done done) {
++    post(QStringLiteral("buy"), {
++        { QStringLiteral("listing_id"), id },
++        { QStringLiteral("key"), requestId },
++    }, std::move(done));
++}
++void LocalGiftProvider::topUp(qint64 amount, Currency currency, const QString &requestId, Done done) {
++    post(QStringLiteral("faucet"), Amount(amount, currencyName(currency), requestId), std::move(done));
++}
++void LocalGiftProvider::transfer(const QString &itemId, const QString &profileId,
++                                const QString &requestId, Done done) {
++    post(QStringLiteral("transfer"), {
++        { QStringLiteral("item_id"), itemId },
++        { QStringLiteral("to_id"), profileId },
++        { QStringLiteral("key"), requestId },
++    }, std::move(done));
++}
++void LocalGiftProvider::list(const QString &itemId, qint64 price, Currency currency,
++                            const QString &requestId, Done done) {
++    post(QStringLiteral("list"), {
++        { QStringLiteral("item_id"), itemId },
++        { QStringLiteral("price"), QJsonValue(price) },
++        { QStringLiteral("currency"), currencyName(currency) },
++        { QStringLiteral("key"), requestId },
++    }, std::move(done));
++}
++void LocalGiftProvider::unlist(const QString &itemId, const QString &requestId, Done done) {
++    post(QStringLiteral("unlist"), {
++        { QStringLiteral("item_id"), itemId },
++        { QStringLiteral("key"), requestId },
++    }, std::move(done));
++}
++void LocalGiftProvider::get(const QString &path, Done done) {
++    call(path, {}, false, Requirement::Session, std::move(done));
++}
++void LocalGiftProvider::post(const QString &path, QJsonObject body, Done done) {
++    call(path, std::move(body), true, Requirement::Session, std::move(done));
++}
++QString LocalGiftProvider::currencyName(Currency currency) {
++    return currency == Currency::Gram ? QStringLiteral("gram") : QStringLiteral("stars");
++}
++
++void LocalGiftProvider::call(const QString &path, QJsonObject body, bool write,
++                             Requirement requirement, Done done) {
++    if (!_port || (requirement != Requirement::None && !_confirmed)) {
++        done(Error(QStringLiteral("Не подтверждён локальный сервер песочницы.")));
++        return;
++    }
++    if (requirement == Requirement::Session && _token.isEmpty()) {
++        done(Error(QStringLiteral("Требуется тестовый вход.")));
++        return;
++    }
++    auto url = QUrl();
++    url.setScheme(QStringLiteral("http"));
++    url.setHost(QStringLiteral("127.0.0.1"));
++    url.setPort(_port);
++    url.setPath(QStringLiteral("/api/") + path);
++    QNetworkRequest req(url);
++    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::ManualRedirectPolicy);
++    req.setAttribute(QNetworkRequest::CookieLoadControlAttribute, QNetworkRequest::Manual);
++    req.setAttribute(QNetworkRequest::CookieSaveControlAttribute, QNetworkRequest::Manual);
++    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
++    req.setRawHeader("Accept", "application/json");
++    req.setRawHeader("User-Agent", "GiftLabNativeCI-v1");
++    if (requirement == Requirement::Session)
++        req.setRawHeader("Authorization", "Bearer " + _token);
++    const auto payload = write ? QJsonDocument(body).toJson(QJsonDocument::Compact) : QByteArray();
++    if (payload.size() > MaxPayload) {
++        done(Error(QStringLiteral("Снимок слишком большой.")));
++        return;
++    }
++    const auto received = write ? _nam.post(req, payload) : _nam.get(req);
++    QObject::connect(received, &QNetworkReply::downloadProgress, received, [received](qint64 n, qint64 total) {
++        if (n > MaxPayload || total > MaxPayload) received->abort();
++    });
++    QObject::connect(received, &QNetworkReply::finished, this,
++        [this, received, requirement, done = std::move(done)]() mutable {
++            received->deleteLater();
++            const auto status = received->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
++            if (status == 401 && requirement == Requirement::Session) _token.clear();
++            const auto bytes = received->read(MaxPayload + 1);
++            if (bytes.size() > MaxPayload) {
++                done(Error(QStringLiteral("Ответ локального сервера слишком большой.")));
++                return;
++            }
++            if (status >= 300 && status < 400) {
++                done(Error(QStringLiteral("Переадресации из песочницы запрещены.")));
++                return;
++            }
++            QJsonParseError parseError;
++            const auto doc = QJsonDocument::fromJson(bytes, &parseError);
++            if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
++                done(Error(QStringLiteral("Локальный сервер не вернул данные Gift Lab.")));
++                return;
++            }
++            const auto obj = doc.object();
++            if (status < 200 || status >= 300 || received->error() != QNetworkReply::NoError) {
++                const auto message = obj.value(QStringLiteral("error")).toString();
++                done(Error(message.isEmpty() ? QStringLiteral("Ошибка локального сервера.") : message));
++                return;
++            }
++            done({obj, {}});
++        });
++}
++} // namespace GiftLab::Offline
+diff --git a/Telegram/SourceFiles/gift_lab_native/local_gift_provider.h b/Telegram/SourceFiles/gift_lab_native/local_gift_provider.h
+new file mode 100644
+--- /dev/null
++++ b/Telegram/SourceFiles/gift_lab_native/local_gift_provider.h
+@@ -0,0 +1,66 @@
++/*
++This source module is an independent local-only experiment for Gift Lab.
++It does not load Telegram Desktop storage and is not authorized to call Telegram.
++*/
++#pragma once
++
++#include <QtCore/QByteArray>
++#include <QtCore/QJsonObject>
++#include <QtCore/QObject>
++#include <QtCore/QString>
++#include <QtNetwork/QNetworkAccessManager>
++
++#include <functional>
++#include <utility>
++
++namespace GiftLab::Offline {
++
++struct Reply final {
++    QJsonObject data;
++    QString error;
++    [[nodiscard]] bool ok() const { return error.isEmpty(); }
++};
++
++enum class Currency { Stars, Gram };
++
++// Candidates for native views, not a Main::Session or MTProto implementation.
++// Every instance contacts a single IPv4 loopback endpoint. Tokens live in memory.
++class LocalGiftProvider final : public QObject {
++public:
++    using Done = std::function<void(Reply)>;
++
++    explicit LocalGiftProvider(quint16 port, QObject *parent = nullptr);
++    void confirmServer(Done done);
++    void beginDemoAlias(const QString &alias, Done done);
++    void unlockDemoAlias(const QString &pin, Done done);
++    void logout(Done done);
++    void profile(Done done);
++    void updateProfile(const QString &name, const QString &bio, bool aliasPublic, Done done);
++    void users(Done done);
++    void catalog(Done done);
++    void inventory(Done done);
++    void ledger(Done done);
++    void importSnapshot(QJsonObject snapshot, Done done);
++    void buy(const QString &id, const QString &requestId, Done done);
++    void topUp(qint64 amount, Currency currency, const QString &requestId, Done done);
++    void transfer(const QString &itemId, const QString &profileId,
++                  const QString &requestId, Done done);
++    void list(const QString &itemId, qint64 price, Currency currency,
++              const QString &requestId, Done done);
++    void unlist(const QString &itemId, const QString &requestId, Done done);
++
++private:
++    enum class Requirement { None, Sandbox, Session };
++    void get(const QString &path, Done done);
++    void post(const QString &path, QJsonObject body, Done done);
++    void call(const QString &path, QJsonObject body, bool write,
++              Requirement requirement, Done done);
++    [[nodiscard]] static QString currencyName(Currency currency);
++
++    const quint16 _port;
++    QNetworkAccessManager _nam;
++    bool _confirmed = false;
++    QString _challenge;
++    QByteArray _token;
++};
++} // namespace GiftLab::Offline
+diff --git a/Telegram/SourceFiles/gift_lab_native/native_screen.cpp b/Telegram/SourceFiles/gift_lab_native/native_screen.cpp
+new file mode 100644
+--- /dev/null
++++ b/Telegram/SourceFiles/gift_lab_native/native_screen.cpp
+@@ -0,0 +1,404 @@
++#include "gift_lab_native/native_screen.h"
++
++#include "gift_lab_native/local_gift_provider.h"
++#include "mainwindow.h"
++#include "ui/rp_widget.h"
++#include "ui/widgets/buttons.h"
++#include "ui/widgets/labels.h"
++
++#include "styles/style_intro.h"
++#include "styles/style_layers.h"
++#include "styles/style_window.h"
++
++#include <QtCore/QFile>
++#include <QtCore/QJsonArray>
++#include <QtCore/QJsonDocument>
++#include <QtCore/QPointer>
++#include <QtCore/QRegularExpression>
++#include <QtCore/QUuid>
++#include <QtGui/QPainter>
++#include <QtGui/QPaintEvent>
++#include <QtGui/QPixmap>
++#include <QtGui/QRegularExpressionValidator>
++#include <QtWidgets/QCheckBox>
++#include <QtWidgets/QFileDialog>
++#include <QtWidgets/QLabel>
++#include <QtWidgets/QLineEdit>
++#include <QtWidgets/QListWidget>
++#include <QtWidgets/QVBoxLayout>
++
++namespace GiftLab::Offline {
++namespace {
++
++constexpr auto kLoopbackPort = quint16(8765);
++constexpr auto kSnapshotMaxBytes = 1024 * 1024;
++
++void SetName(QWidget *widget, const QString &id, const QString &accessible) {
++    widget->setObjectName(id);
++    widget->setAccessibleName(accessible);
++#if QT_VERSION >= QT_VERSION_CHECK(6, 9, 0)
++    widget->setAccessibleIdentifier(id);
++#endif
++}
++
++enum class Page { Welcome, Alias, Code, Profile, Market, Purchase, Inventory };
++
++QString Read(const QJsonObject &obj, const QString &key) {
++    return obj.value(key).toString();
++}
++
++// Hosted by Telegram Desktop's own MainWindow. No account/session is
++// constructed here. All rendered profile and gift data belongs to the lab.
++class Screen final : public Ui::RpWidget {
++public:
++    explicit Screen(QWidget *parent)
++    : Ui::RpWidget(parent), _provider(kLoopbackPort, this), _layout(new QVBoxLayout(this)) {
++        setObjectName(u"giftLabNativeBody"_q);
++        _layout->setContentsMargins(40, 24, 40, 24);
++        _layout->setSpacing(13);
++        render();
++    }
++
++protected:
++    void paintEvent(QPaintEvent *event) override {
++        QPainter(this).fillRect(event->rect(), st::windowBg->c);
++    }
++
++private:
++    void clear() {
++        while (const auto item = _layout->takeAt(0)) {
++            if (const auto widget = item->widget()) {
++                widget->hide();
++                widget->deleteLater();
++            }
++            delete item;
++        }
++        _input = nullptr;
++        _error = nullptr;
++        _buy = nullptr;
++        _selected = nullptr;
++        _profileName = nullptr;
++        _profileBio = nullptr;
++        _privateNumber = nullptr;
++    }
++    void label(const QString &text, const style::FlatLabel &style, const QString &id = {}) {
++        auto result = new Ui::FlatLabel(this, style);
++        result->setText(text);
++        SetName(result, id, text);
++        _layout->addWidget(result, 0, Qt::AlignHCenter);
++    }
++    Ui::RoundButton *button(const QString &text, const QString &id, Fn<void()> callback) {
++        auto result = new Ui::RoundButton(this, rpl::single(text), st::introNextButton);
++        SetName(result, id, text);
++        result->setClickedCallback(std::move(callback));
++        _layout->addWidget(result, 0, Qt::AlignHCenter);
++        return result;
++    }
++    QLineEdit *field(const QString &display, const QString &id,
++                     const QString &value, int maxLength) {
++        auto result = new QLineEdit(value, this);
++        SetName(result, id, display);
++        result->setPlaceholderText(display);
++        result->setMaxLength(maxLength);
++        result->setMinimumWidth(280);
++        result->setMinimumHeight(36);
++        _layout->addWidget(result, 0, Qt::AlignHCenter);
++        return result;
++    }
++    void error(const QString &text) {
++        if (_error) {
++            _error->setText(text);
++            _error->setAccessibleName(text);
++        }
++    }
++    void setPage(Page page) {
++        if (_waiting) return;
++        _page = page;
++        render();
++    }
++    void menu() {
++        button(u"Профиль"_q, u"giftLabProfile"_q, [this] { loadProfile(Page::Profile); });
++        button(u"Маркет"_q, u"giftLabMarket"_q, [this] { loadProfile(Page::Market); });
++        button(u"Коллекция"_q, u"giftLabInventory"_q, [this] { loadProfile(Page::Inventory); });
++    }
++    void render() {
++        clear();
++        label(u"GIFT LAB · ЛОКАЛЬНАЯ ПЕСОЧНИЦА"_q, st::introDescription, u"giftLabSandboxMark"_q);
++        _layout->addStretch();
++        switch (_page) {
++        case Page::Welcome: {
++            auto logo = new QLabel(this);
++            logo->setPixmap(QPixmap::fromImage(Window::Logo()).scaled(88, 88,
++                Qt::KeepAspectRatio, Qt::SmoothTransformation));
++            _layout->addWidget(logo, 0, Qt::AlignHCenter);
++            label(u"Telegram Desktop"_q, st::introCoverTitle, u"giftLabTitle"_q);
++            label(u"Тестовые профили и подарки. Без SMS и реального Telegram."_q,
++                st::introDescription);
++            button(u"Начать"_q, u"giftLabStart"_q, [this] {
++                if (_waiting) return;
++                _waiting = true;
++                _provider.confirmServer([this](Reply r) {
++                    _waiting = false;
++                    if (!r.ok()) { error(r.error); return; }
++                    setPage(Page::Alias);
++                });
++            });
++        } break;
++        case Page::Alias:
++            label(u"Тестовый номер"_q, st::introTitle);
++            label(u"Придумай цифровой номер. Не вводи настоящий телефон."_q,
++                st::introDescription);
++            _input = field(u"Тестовый номер"_q, u"giftLabAlias"_q, u"70001"_q, 15);
++            _input->setInputMethodHints(Qt::ImhDigitsOnly);
++            _input->setValidator(new QRegularExpressionValidator(
++                QRegularExpression(u"[0-9]{1,15}"_q), _input));
++            connect(_input, &QLineEdit::returnPressed, this, [this] { beginAlias(); });
++            button(u"Продолжить"_q, u"giftLabAliasContinue"_q, [this] { beginAlias(); });
++            button(u"Назад"_q, u"giftLabBack"_q, [this] { setPage(Page::Welcome); });
++            break;
++        case Page::Code:
++            label(u"Код песочницы"_q, st::introTitle);
++            label(u"Локальный PIN: 890909. SMS не отправляется. Не вводи код Telegram."_q,
++                st::introDescription);
++            _input = field(u"Код песочницы"_q, u"giftLabPin"_q, {}, 6);
++            _input->setInputMethodHints(Qt::ImhDigitsOnly);
++            _input->setValidator(new QRegularExpressionValidator(
++                QRegularExpression(u"[0-9]{6}"_q), _input));
++            connect(_input, &QLineEdit::returnPressed, this, [this] { unlock(); });
++            button(u"Войти"_q, u"giftLabPinContinue"_q, [this] { unlock(); });
++            button(u"Назад"_q, u"giftLabBack"_q, [this] { setPage(Page::Alias); });
++            break;
++        case Page::Profile:
++            label(u"Тестовый профиль"_q, st::introTitle);
++            label(u"Номер: %1  ·  Уровень %2"_q
++                .arg(Read(_profile, u"alias"_q))
++                .arg(_profile.value(u"level"_q).toInt()),
++                st::introDescription, u"giftLabProfileLevel"_q);
++            balance();
++            _profileName = field(u"Имя профиля"_q, u"giftLabProfileName"_q, Read(_profile, u"name"_q), 48);
++            _profileBio = field(u"О себе"_q, u"giftLabProfileBio"_q, Read(_profile, u"bio"_q), 180);
++            _privateNumber = new QCheckBox(u"Показывать тестовый номер"_q, this);
++            _privateNumber->setChecked(_profile.value(u"phone_public"_q).toBool());
++            _privateNumber->setObjectName(u"giftLabPublicAlias"_q);
++            _layout->addWidget(_privateNumber, 0, Qt::AlignHCenter);
++            button(u"Сохранить профиль"_q, u"giftLabSaveProfile"_q, [this] { saveProfile(); });
++            menu();
++            button(u"Выйти из песочницы"_q, u"giftLabLogout"_q, [this] { logout(); });
++            break;
++        case Page::Market:
++        case Page::Inventory: {
++            const auto market = _page == Page::Market;
++            label(market ? u"Маркет подарков"_q : u"Твоя коллекция"_q, st::introTitle);
++            label(market
++                ? u"Демо и снимок объявлений. Покупки меняют только местный баланс."_q
++                : u"Подарки, полученные только в этой песочнице."_q, st::introDescription);
++            balance();
++            auto list = new QListWidget(this);
++            list->setObjectName(market ? u"giftLabCatalog"_q : u"giftLabOwnedGifts"_q);
++            list->setAccessibleName(market ? u"Локальные лоты"_q : u"Купленные подарки"_q);
++            list->setMinimumHeight(100);
++            list->setMaximumHeight(240);
++            for (const auto &value : _items) {
++                const auto obj = value.toObject();
++                auto text = Read(obj, u"title"_q);
++                if (text.isEmpty()) continue;
++                if (market) text += u"   ·   "_q + price(obj) + u"   ·   "_q + origin(obj);
++                auto item = new QListWidgetItem(text, list);
++                item->setData(Qt::UserRole, Read(obj, u"id"_q));
++            }
++            _selected = list;
++            _layout->addWidget(list, 1);
++            if (list->count()) list->setCurrentRow(0);
++            if (market) _buy = button(u"Открыть лот"_q, u"giftLabOpenListing"_q, [this] { open(); });
++            if (_buy) _buy->setEnabled(list->count() > 0);
++            if (market) button(u"Импортировать снимок"_q, u"giftLabImportSnapshot"_q,
++                [this] { importSnapshot(); });
++            menu();
++        } break;
++        case Page::Purchase:
++            label(Read(_offer, u"title"_q), st::introTitle, u"giftLabListingTitle"_q);
++            label(price(_offer) + u"   ·   "_q + origin(_offer),
++                st::introDescription, u"giftLabPrice"_q);
++            label(u"Списание только в песочнице. Реальный подарок не покупается."_q,
++                st::introDescription);
++            button(u"Купить локально"_q, u"giftLabPurchase"_q, [this] { buy(); });
++            button(u"Назад"_q, u"giftLabBack"_q, [this] { loadProfile(Page::Market); });
++            break;
++        }
++        _error = new Ui::FlatLabel(this, st::introDescription);
++        _error->setObjectName(u"giftLabFeedback"_q);
++        _layout->addWidget(_error, 0, Qt::AlignHCenter);
++        _layout->addStretch();
++        if (_input) {
++            _input->setFocus();
++            _input->selectAll();
++        }
++    }
++    QString amount(const QJsonObject &v, const QString &key) const {
++        return QString::number(v.value(key).toInteger());
++    }
++    QString price(const QJsonObject &v) const {
++        return amount(v, u"price"_q) + (Read(v, u"currency"_q) == u"gram"_q ? u" Gram"_q : u" Stars"_q);
++    }
++    QString origin(const QJsonObject &v) const {
++        const auto src = Read(v, u"source"_q);
++        if (src == u"telegram_snapshot"_q) return u"Снимок Telegram / не онлайн"_q;
++        return src == u"demo"_q ? u"Демо"_q : u"Локальная перепродажа"_q;
++    }
++    void balance() {
++        label(amount(_profile, u"stars"_q) + u" Stars   ·   "_q
++            + amount(_profile, u"gram"_q) + u" Gram"_q,
++            st::introDescription, u"giftLabBalance"_q);
++    }
++    void beginAlias() {
++        if (_waiting || !_input) return;
++        _waiting = true;
++        error(QString());
++        _provider.beginDemoAlias(_input->text(), [this](Reply r) {
++            _waiting = false;
++            if (!r.ok()) { error(r.error); return; }
++            setPage(Page::Code);
++        });
++    }
++    void unlock() {
++        if (_waiting || !_input) return;
++        _waiting = true;
++        error(QString());
++        _provider.unlockDemoAlias(_input->text(), [this](Reply r) {
++            _waiting = false;
++            if (!r.ok()) { error(r.error); return; }
++            _profile = r.data.value(u"profile"_q).toObject();
++            setPage(Page::Profile);
++        });
++    }
++    void saveProfile() {
++        if (_waiting || !_profileName || !_profileBio || !_privateNumber) return;
++        _waiting = true;
++        error(QString());
++        _provider.updateProfile(_profileName->text(), _profileBio->text(),
++            _privateNumber->isChecked(), [this](Reply r) {
++                _waiting = false;
++                if (!r.ok()) { error(r.error); return; }
++                _profile = r.data;
++                setPage(Page::Profile);
++                error(u"Профиль сохранён."_q);
++            });
++    }
++    void loadProfile(Page next, QString success = {}) {
++        if (_waiting) return;
++        _waiting = true;
++        _provider.profile([this, next, success = std::move(success)](Reply result) {
++            if (!result.ok()) {
++                _waiting = false;
++                setPage(Page::Welcome);
++                error(result.error);
++                return;
++            }
++            _profile = result.data;
++            if (next == Page::Market || next == Page::Inventory) {
++                auto done = [this, next, success](Reply rows) {
++                    _waiting = false;
++                    if (!rows.ok()) { error(rows.error); return; }
++                    _items = rows.data.value(u"items"_q).toArray();
++                    setPage(next);
++                    if (!success.isEmpty()) error(success);
++                };
++                if (next == Page::Market) _provider.catalog(std::move(done));
++                else _provider.inventory(std::move(done));
++            } else {
++                _waiting = false;
++                setPage(next);
++                if (!success.isEmpty()) error(success);
++            }
++        });
++    }
++    void open() {
++        if (_waiting || !_selected || !_selected->currentItem()) return;
++        const auto id = _selected->currentItem()->data(Qt::UserRole).toString();
++        for (const auto &v : _items) {
++            const auto x = v.toObject();
++            if (Read(x, u"id"_q) != id || id.isEmpty()) continue;
++            _offer = x;
++            _pendingId = QUuid::createUuid().toString(QUuid::WithoutBraces);
++            setPage(Page::Purchase);
++            return;
++        }
++    }
++    void buy() {
++        if (_waiting || _pendingId.isEmpty()) return;
++        _waiting = true;
++        error(QString());
++        _provider.buy(Read(_offer, u"id"_q), _pendingId, [this](Reply r) {
++            _waiting = false;
++            if (!r.ok()) { error(r.error); return; }
++            _pendingId.clear();
++            loadProfile(Page::Inventory, u"Куплено в песочнице."_q);
++        });
++    }
++    void importSnapshot() {
++        if (_waiting) return;
++        const auto selected = QFileDialog::getOpenFileName(window(), u"Импорт снимка Telegram"_q,
++            {}, u"Нормализованный снимок (*.json)"_q);
++        if (selected.isEmpty()) return;
++        auto file = QFile(selected);
++        if (!file.open(QIODevice::ReadOnly) || file.size() > kSnapshotMaxBytes) {
++            error(u"Снимок недоступен или больше 1 МБ."_q);
++            return;
++        }
++        auto parse = QJsonParseError();
++        const auto doc = QJsonDocument::fromJson(file.read(kSnapshotMaxBytes + 1), &parse);
++        const auto obj = doc.object();
++        if (parse.error != QJsonParseError::NoError
++            || Read(obj, u"source"_q) != u"telegram_snapshot"_q
++            || obj.value(u"schema"_q).toInt() != 1
++            || !obj.value(u"items"_q).isArray()) {
++            error(u"Укажи нормализованный снимок, а не файл сессии или журнал Telegram."_q);
++            return;
++        }
++        _waiting = true;
++        _provider.importSnapshot(obj, [this](Reply r) {
++            _waiting = false;
++            if (!r.ok()) { error(r.error); return; }
++            loadProfile(Page::Market, u"Снимок загружен. Цены не обновляются автоматически."_q);
++        });
++    }
++    void logout() {
++        if (_waiting) return;
++        _waiting = true;
++        _provider.logout([this](Reply) {
++            _waiting = false;
++            _profile = {};
++            _items = {};
++            _offer = {};
++            _pendingId.clear();
++            setPage(Page::Welcome);
++        });
++    }
++
++    LocalGiftProvider _provider;
++    QVBoxLayout *_layout;
++    QPointer<Ui::FlatLabel> _error;
++    QPointer<Ui::RoundButton> _buy;
++    QPointer<QLineEdit> _input, _profileName, _profileBio;
++    QPointer<QCheckBox> _privateNumber;
++    QPointer<QListWidget> _selected;
++    QJsonObject _profile, _offer;
++    QJsonArray _items;
++    QString _pendingId;
++    Page _page = Page::Welcome;
++    bool _waiting = false;
++};
++
++} // namespace
++
++void AttachNativeScreen(MainWindow &window) {
++    auto parent = window.bodyWidget();
++    auto layout = new QVBoxLayout(parent);
++    layout->setContentsMargins(0, 0, 0, 0);
++    layout->setSpacing(0);
++    auto screen = new Screen(parent);
++    layout->addWidget(screen);
++    screen->show();
++}
++
++} // namespace GiftLab::Offline
+diff --git a/Telegram/SourceFiles/gift_lab_native/native_screen.h b/Telegram/SourceFiles/gift_lab_native/native_screen.h
+new file mode 100644
+--- /dev/null
++++ b/Telegram/SourceFiles/gift_lab_native/native_screen.h
+@@ -0,0 +1,7 @@
++#pragma once
++
++class MainWindow;
++
++namespace GiftLab::Offline {
++void AttachNativeScreen(MainWindow &window);
++} // namespace GiftLab::Offline
