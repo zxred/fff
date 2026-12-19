@@ -1,0 +1,273 @@
+name: Telegram Desktop native Windows
+
+on:
+  push:
+    branches: [native-build/windows-native]
+    paths: [native-build/trigger.json]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: dependencies, baseline, or sandbox
+        type: choice
+        options: [dependencies, baseline, sandbox]
+        default: dependencies
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gift-lab-windows-x64
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  UPSTREAM_COMMIT: 2ace1e894515be4cf8c9e9c69347346404effe42
+  UPSTREAM_TAG: v7.5.3
+  BUILD_ROOT_DIR: 'C:\TBuild-GiftLab'
+  PINNED_SDK: 10.0.26100.0
+  PINNED_TOOLSET: 14.44
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  native-x64:
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 350
+    steps:
+      - name: Checkout the build instructions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Select requested build mode
+        id: mode
+        env:
+          REQUESTED_MODE: ${{ inputs.mode }}
+        run: |
+          $mode = $env:REQUESTED_MODE
+          if (-not $mode) {
+            $mode = (Get-Content native-build/trigger.json -Raw | ConvertFrom-Json).mode
+          }
+          if ($mode -notin @('dependencies','baseline','sandbox')) { throw 'Unknown native build mode' }
+          if ($mode -eq 'sandbox') {
+            foreach ($path in @('native-build/tdesktop-native-lab.patch','native-build/smoke-native.ps1')) {
+              if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Sandbox stage needs $path" }
+            }
+          }
+          "value=$mode" >> $env:GITHUB_OUTPUT
+          @(
+            "TDESKTOP=$env:BUILD_ROOT_DIR\tdesktop"
+            "LIBRARIES=$env:BUILD_ROOT_DIR\Libraries\win64"
+            "PROOF=$env:GITHUB_WORKSPACE\native-proof"
+          ) >> $env:GITHUB_ENV
+          Write-Host "Requested mode: $mode"
+
+      - name: Free development space on the disposable runner
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Requires a disposable hosted runner' }
+          $before = (Get-PSDrive C).Free
+          $paths = @(
+            'C:\Android\android-sdk', 'C:\Miniconda', 'C:\Program Files\Docker',
+            'C:\ProgramData\DockerDesktop', 'C:\Program Files\PostgreSQL',
+            'C:\PostgreSQL', 'C:\Program Files\MongoDB', 'C:\Program Files\R',
+            'C:\ghcup', 'C:\cabal', 'C:\vcpkg'
+          )
+          Get-Service docker,com.docker.service -ErrorAction SilentlyContinue |
+            Stop-Service -Force -ErrorAction SilentlyContinue
+          foreach ($path in $paths) {
+            if (Test-Path -LiteralPath $path) {
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Continue
+            }
+          }
+          foreach ($pattern in @('Go*','Ruby*','PyPy*','Java_*')) {
+            Get-ChildItem (Join-Path $env:RUNNER_TOOL_CACHE $pattern) -ErrorAction SilentlyContinue |
+              Remove-Item -Recurse -Force -ErrorAction Continue
+          }
+          $after = (Get-PSDrive C).Free
+          Write-Host ('SSD free: {0:N1} -> {1:N1} GiB' -f ($before/1GB), ($after/1GB))
+          if ($after -lt 28GB) { throw 'Under 28 GiB free even after cleanup; cannot start the cold build safely' }
+
+      - name: Verify native tools and pin the upstream tree
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $install = & $vswhere -latest -products '*' -version '[18.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.14.44.17.14.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $install) { throw 'Visual Studio 2026 with MSVC 14.44 not installed' }
+          $vcvars = Join-Path "$install" 'VC\Auxiliary\Build\vcvars64.bat'
+          if (-not (Test-Path -LiteralPath $vcvars)) { throw 'Missing vcvars64.bat' }
+          $sdkBase = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10'
+          if (-not (Test-Path (Join-Path $sdkBase "Include\$env:PINNED_SDK\um\Windows.h"))) { throw 'Missing pinned SDK headers' }
+          if (-not (Test-Path (Join-Path $sdkBase "Lib\$env:PINNED_SDK\um\x64\kernel32.lib"))) { throw 'Missing pinned SDK libraries' }
+          "VCVARS=$vcvars" >> $env:GITHUB_ENV
+          foreach ($tool in @('git','cmake','ninja','nuget','python')) { Get-Command $tool -ErrorAction Stop | Format-Table Name,Source }
+          New-Item -ItemType Directory -Force $env:BUILD_ROOT_DIR, $env:LIBRARIES, $env:PROOF | Out-Null
+          git config --global core.longpaths true
+          git config --global user.name Gift-Lab-CI
+          git config --global user.email native-build@example.invalid
+          git clone --depth 1 --filter=blob:none --single-branch --branch $env:UPSTREAM_TAG https://github.com/telegramdesktop/tdesktop.git $env:TDESKTOP
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream clone failed' }
+          $head = git -C $env:TDESKTOP rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -ne $env:UPSTREAM_COMMIT) { throw "Unexpected upstream revision: $head" }
+          git -C $env:TDESKTOP submodule update --init --recursive --depth 1 --jobs 4
+          if ($LASTEXITCODE -ne 0) { throw 'Submodule materialization failed' }
+          git -C $env:TDESKTOP submodule status --recursive | Set-Content (Join-Path $env:PROOF 'submodules.txt')
+          $proof = [ordered]@{
+            source='telegramdesktop/tdesktop'
+            sourceCommit=$head
+            runner=$env:ImageOS
+            sdk=$env:PINNED_SDK
+            compiler='MSVC x64 14.44'
+            freeGiB=[math]::Round((Get-PSDrive C).Free / 1GB,2)
+            stockClientRun=$false
+          }
+          $proof | ConvertTo-Json | Set-Content (Join-Path $env:PROOF 'toolchain.json')
+
+      - name: Verify exact active compiler and SDK
+        shell: cmd
+        run: |
+          call "%VCVARS%" %PINNED_SDK% -vcvars_ver=%PINNED_TOOLSET% || exit /b 1
+          if /I not "%Platform%"=="x64" exit /b 1
+          if /I not "%WindowsSDKVersion%"=="%PINNED_SDK%\" exit /b 1
+          echo %VCToolsVersion% | findstr /B "14.44." > nul || exit /b 1
+          where cl || exit /b 1
+          cmake --version || exit /b 1
+          ninja --version || exit /b 1
+
+      - name: Restore dependency cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        id: deps
+        with:
+          path: |
+            C:\TBuild-GiftLab\ThirdParty
+            C:\TBuild-GiftLab\Libraries\win64
+          key: tdesktop-2ace1e8945-vs18-x64-14.44-sdk26100-debug-v1
+
+      - name: Prepare official Windows dependencies
+        shell: cmd
+        run: |
+          call "%VCVARS%" %PINNED_SDK% -vcvars_ver=%PINNED_TOOLSET% || exit /b 1
+          call "%TDESKTOP%\Telegram\build\prepare\win.bat" skip-release silent || exit /b 1
+
+      - name: Remove dependency build intermediates for this runner
+        shell: bash
+        run: |
+          bash "$(cygpath -u "$TDESKTOP")/Telegram/build/libraries_prune.sh" "$(cygpath -u "$LIBRARIES")" tdesktop_rust/out \
+            -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' \
+            -o -name '*.inc' -o -name '*.cmake' -o -name '*.pc' \
+            -o -path '*/include/*' -o -path '*/objects-*' -o -path '*/cache_keys/*' \
+            -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' -o -path '*/src/wallet_engine/*'
+
+      - name: Record dependency preparation proof and cache size
+        id: size
+        run: |
+          $bytes = 0
+          foreach ($root in @(Join-Path $env:BUILD_ROOT_DIR 'ThirdParty'; $env:LIBRARIES)) {
+            if (Test-Path -LiteralPath $root) {
+              $sum = (Get-ChildItem -LiteralPath $root -File -Recurse -Force -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+              if ($sum) { $bytes += $sum }
+            }
+          }
+          @{ dependencyBytes=$bytes; freeBytes=(Get-PSDrive C).Free; prepared=$true } |
+            ConvertTo-Json | Set-Content (Join-Path $env:PROOF 'dependency-preparation.json')
+          "cacheable=$(([string]($bytes -gt 0 -and $bytes -lt 8GB)).ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+
+      - name: Save dependencies before attempting the expensive client build
+        if: steps.deps.outputs.cache-hit != 'true' && steps.size.outputs.cacheable == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            C:\TBuild-GiftLab\ThirdParty
+            C:\TBuild-GiftLab\Libraries\win64
+          key: tdesktop-2ace1e8945-vs18-x64-14.44-sdk26100-debug-v1
+
+      - name: Apply only the reviewed native sandbox patch
+        if: steps.mode.outputs.value == 'sandbox'
+        run: |
+          $patch = Join-Path $env:GITHUB_WORKSPACE 'native-build\tdesktop-native-lab.patch'
+          git -C $env:TDESKTOP apply --check --index $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Sandbox patch does not apply to the pinned source' }
+          git -C $env:TDESKTOP apply --index $patch
+          if ($LASTEXITCODE -ne 0) { throw 'Patch application failed' }
+          git -C $env:TDESKTOP diff --cached --name-only |
+            Set-Content (Join-Path $env:PROOF 'patched-files.txt')
+          (Get-FileHash $patch -Algorithm SHA256).Hash |
+            Set-Content (Join-Path $env:PROOF 'patch.sha256')
+
+      - name: Configure the real Telegram target and compile
+        if: steps.mode.outputs.value != 'dependencies'
+        env:
+          BUILD_MODE: ${{ steps.mode.outputs.value }}
+        shell: cmd
+        run: |
+          call "%VCVARS%" %PINNED_SDK% -vcvars_ver=%PINNED_TOOLSET% || exit /b 1
+          cd /d "%TDESKTOP%\Telegram" || exit /b 1
+          set LAB_FLAG=
+          if /I "%BUILD_MODE%"=="sandbox" set LAB_FLAG=-DTDESKTOP_GIFT_LAB=ON
+          call configure.bat ^
+            "-GNinja Multi-Config" ^
+            -DCMAKE_CONFIGURATION_TYPES=Debug ^
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT= ^
+            -DDESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -DDESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
+            -DTDESKTOP_API_TEST=OFF ^
+            -DTDESKTOP_API_ID=1 ^
+            -DTDESKTOP_API_HASH=not_a_telegram_api_hash ^
+            %LAB_FLAG% || exit /b 1
+          cmake --build ..\out --config Debug --target Telegram --parallel 3 || exit /b 1
+
+      - name: Verify native PE identity
+        if: steps.mode.outputs.value != 'dependencies'
+        env:
+          BUILD_MODE: ${{ steps.mode.outputs.value }}
+        run: |
+          $exe = Join-Path $env:TDESKTOP 'out\Debug\Telegram.exe'
+          if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Missing $exe" }
+          $file = [IO.File]::OpenRead($exe)
+          $r = [IO.BinaryReader]::new($file)
+          try {
+            if ($r.ReadUInt16() -ne 0x5a4d) { throw 'Not an MZ executable' }
+            $file.Position = 0x3c
+            $file.Position = $r.ReadUInt32()
+            if ($r.ReadUInt32() -ne 0x4550 -or $r.ReadUInt16() -ne 0x8664) { throw 'Not an AMD64 PE executable' }
+          } finally { $r.Dispose(); $file.Dispose() }
+          @{ target='Telegram'; format='PE AMD64'; mode=$env:BUILD_MODE; bytes=(Get-Item $exe).Length;
+             sha256=(Get-FileHash $exe -Algorithm SHA256).Hash; configuration='Debug'; runtimeVerified=$false } |
+            ConvertTo-Json | Set-Content (Join-Path $env:PROOF 'native-build.json')
+
+      - name: Run isolated native Windows acceptance
+        if: steps.mode.outputs.value == 'sandbox'
+        shell: powershell
+        run: |
+          & .\native-build\smoke-native.ps1 -Exe "$env:TDESKTOP\out\Debug\Telegram.exe" -Proof "$env:PROOF\native-smoke.json" -ProjectRoot $env:GITHUB_WORKSPACE -MustBlockExternalEgress
+          if (-not $?) { throw 'Native smoke failed' }
+          if (-not (Test-Path -LiteralPath "$env:PROOF\native-smoke.json" -PathType Leaf)) { throw 'Missing native safety/behavior test report' }
+          $smoke = Get-Content "$env:PROOF\native-smoke.json" -Raw | ConvertFrom-Json
+          $build = Get-Content "$env:PROOF\native-build.json" -Raw | ConvertFrom-Json
+          if ($smoke.status -ne 'passed' -or -not $smoke.native_ui -or $build.sha256 -ne $smoke.sha256) {
+            throw 'Windows UI acceptance did not verify the exact build'
+          }
+          $build.runtimeVerified = $true
+          $build | ConvertTo-Json | Set-Content "$env:PROOF\native-build.json"
+
+      - name: Upload the patched native smoke-tested prototype only
+        if: steps.mode.outputs.value == 'sandbox' && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: gift-lab-native-win64-debug
+          path: |
+            C:\TBuild-GiftLab\tdesktop\out\Debug\Telegram.exe
+            native-proof/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Preserve build evidence, never upload scratch/data
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: native-windows-evidence
+          path: native-proof/
+          if-no-files-found: ignore
+          retention-days: 7
